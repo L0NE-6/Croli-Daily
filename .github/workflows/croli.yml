@@ -1,0 +1,53 @@
+name: 🟪 Croli Daily
+
+on:
+  schedule:
+    - cron: "35 23 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: croli-daily
+  cancel-in-progress: false
+
+jobs:
+  checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Shanghai
+      CROLI_TOKENS: ${{ secrets.CROLI_TOKENS }}
+      CROLI_TOKEN: ${{ secrets.CROLI_TOKEN }}
+      CROLI_JSONL: ${{ secrets.CROLI_JSONL }}
+      CROLI_NOTIFY: ${{ secrets.CROLI_NOTIFY }}
+      PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+      BARK_URL: ${{ secrets.BARK_URL }}
+      SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+      WXPUSHER_APP_TOKEN: ${{ secrets.WXPUSHER_APP_TOKEN }}
+      WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
+      WECOM_WEBHOOK: ${{ secrets.WECOM_WEBHOOK }}
+      DINGTALK_WEBHOOK: ${{ secrets.DINGTALK_WEBHOOK }}
+      DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Detect account configuration
+        id: config
+        run: |
+          if [ -n "$CROLI_TOKENS$CROLI_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run check-in
+        if: steps.config.outputs.configured == 'true'
+        run: python croli_daily.py
+      - name: No account configured
+        if: steps.config.outputs.configured != 'true'
+        run: echo "::warning::未配置 CROLI_TOKENS/CROLI_TOKEN，跳过签到。"
