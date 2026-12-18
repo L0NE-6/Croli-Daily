@@ -13,6 +13,7 @@ import re
 import sys
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence
@@ -23,8 +24,13 @@ VERSION = "1.0.0"
 CREDITS_BASE = "https://ds.croli.net/credits"
 OPS_HOME_PATH = "/v1/ops/home"
 OPS_CHECKIN_PATH = "/v1/ops/checkin"
+OPS_EVENTS_PATH = "/v1/ops/events"
+OPS_TASKS_PATH = "/v1/ops/tasks"
 BALANCE_PATH = "/v1/account/balance"
 CHECKIN_KEY = "daily-checkin"
+FIRST_CHAT_KEY = "daily-first-chat"
+FIRST_CHAT_EVENT_KEY = "agent_turn_completed"
+DONE_STATUSES = ("claimed", "completed", "complete", "done", "received")
 DEFAULT_TIMEOUT = 20
 
 _SECRET_RE = re.compile(
@@ -195,7 +201,7 @@ def _home_data(payload: Any) -> Dict[str, Any]:
     raise ProtocolError("Croli home 响应不是对象")
 
 
-def find_task(home: Dict[str, Any]) -> Dict[str, Any]:
+def find_task_by_key(home: Dict[str, Any], key: str) -> Optional[Dict[str, Any]]:
     programs = home.get("programs")
     if not isinstance(programs, list):
         raise ProtocolError("Croli home 缺少 programs")
@@ -206,26 +212,151 @@ def find_task(home: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(tasks, list):
             continue
         for task in tasks:
-            if isinstance(task, dict) and str(task.get("key") or "") == CHECKIN_KEY:
+            if isinstance(task, dict) and str(task.get("key") or "") == key:
                 return task
-    raise ProtocolError("Croli home 没有 daily-checkin 任务")
+    return None
+
+
+def find_task(home: Dict[str, Any]) -> Dict[str, Any]:
+    task = find_task_by_key(home, CHECKIN_KEY)
+    if task is None:
+        raise ProtocolError("Croli home 没有 daily-checkin 任务")
+    return task
 
 
 def task_done(task: Dict[str, Any]) -> bool:
     status = str(task.get("status") or "").lower()
-    if status in ("claimed", "completed", "complete", "done"):
+    if status in DONE_STATUSES:
         return True
     milestones = task.get("milestones")
     if isinstance(milestones, list):
         for milestone in milestones:
-            if isinstance(milestone, dict) and str(milestone.get("status") or "").lower() in (
-                "claimed",
-                "completed",
-                "complete",
-                "done",
-            ):
+            if isinstance(milestone, dict) and str(milestone.get("status") or "").lower() in DONE_STATUSES:
                 return True
     return False
+
+
+def task_claimable(task: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """返回可领取的里程碑（milestoneIndex + periodKey）；不可领返回 None。"""
+    milestones = task.get("milestones")
+    if isinstance(milestones, list):
+        for milestone in milestones:
+            if isinstance(milestone, dict) and str(milestone.get("status") or "").lower() == "claimable":
+                index = milestone.get("index")
+                return {
+                    "milestoneIndex": int(index) if isinstance(index, (int, float)) else 0,
+                    "periodKey": str(task.get("periodKey") or "").strip(),
+                }
+    if str(task.get("status") or "").lower() == "claimable":
+        return {"milestoneIndex": 0, "periodKey": str(task.get("periodKey") or "").strip()}
+    return None
+
+
+def claim_task(session: requests.Session, task_id: Any, milestone_index: int = 0,
+               period_key: str = "") -> Any:
+    """POST /v1/ops/tasks/<taskId>/claim {milestoneIndex, periodKey?}。"""
+    path = "%s/%s/claim" % (OPS_TASKS_PATH, urllib.parse.quote(str(task_id), safe=""))
+    body: Dict[str, Any] = {"milestoneIndex": milestone_index}
+    if period_key:
+        body["periodKey"] = period_key
+    return request_json(session, "POST", path, body=body)
+
+
+def _payload_data(payload: Any) -> Dict[str, Any]:
+    if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
+        return payload["data"]
+    return payload if isinstance(payload, dict) else {}
+
+
+def submit_first_chat_event(session: requests.Session, event_id: Optional[str] = None) -> Any:
+    """POST /v1/ops/events：上报 agent_turn_completed（每日首次对话奖励的事件协议）。"""
+    return request_json(session, "POST", OPS_EVENTS_PATH, body={
+        "eventKey": FIRST_CHAT_EVENT_KEY,
+        "eventId": event_id or str(uuid.uuid4()),
+        "metadata": {"source": "task_center"},
+    })
+
+
+def first_chat_credit(payload: Any) -> float:
+    data = _payload_data(payload)
+    for key in ("autoGrantedCredits", "auto_granted_credits", "creditsAwarded", "credits_awarded"):
+        value = _number(data.get(key))
+        if value is not None:
+            return value
+    return 0.0
+
+
+def run_first_chat(session: requests.Session, home: Dict[str, Any]) -> Optional[AccountResult]:
+    """每日首次对话奖励（daily-first-chat）：上报事件 → 回读 → 领取里程碑。"""
+    task = find_task_by_key(home, FIRST_CHAT_KEY)
+    if task is None:
+        return None
+    if task_done(task):
+        return AccountResult(account=None, ok=True, outcome="done", message="今日首次对话奖励已领取",
+                             detail={"task": task})
+    status = str(task.get("status") or "").lower()
+    if status in ("inactive", "ended", "expired", "disabled", "paused"):
+        return AccountResult(account=None, ok=True, outcome="inactive", message="每日首次对话活动当前未开放",
+                             detail={"task": task})
+    if status in ("ineligible", "not_eligible", "blocked"):
+        return AccountResult(account=None, ok=True, outcome="ineligible", message="账号不能参加每日首次对话奖励",
+                             detail={"task": task})
+    if status in ("captcha", "challenge", "verification_required"):
+        return AccountResult(account=None, ok=True, outcome="inactive", message="每日首次对话需要验证码",
+                             detail={"task": task})
+
+    credit = 0.0
+    claimable = task_claimable(task)
+    if claimable:
+        claim_response = claim_task(session, task.get("id"), claimable["milestoneIndex"], claimable["periodKey"])
+        credit += first_chat_credit(claim_response)
+    else:
+        response = submit_first_chat_event(session)
+        credit += first_chat_credit(response)
+        data = _payload_data(response)
+        if data.get("pendingVerification") is True:
+            return AccountResult(account=None, ok=True, outcome="inactive", message="首次对话奖励验证中，稍后自动到账",
+                                 detail={"pending_verification": True, "task": task})
+
+    home_after = get_home(session)
+    task_after = find_task_by_key(home_after, FIRST_CHAT_KEY)
+    if task_after is not None and task_claimable(task_after):
+        claim = task_claimable(task_after)
+        claim_response = claim_task(session, task_after.get("id"), claim["milestoneIndex"], claim["periodKey"])
+        credit += first_chat_credit(claim_response)
+        home_after = get_home(session)
+        task_after = find_task_by_key(home_after, FIRST_CHAT_KEY)
+    if task_after is not None and task_done(task_after):
+        outcome = "claimed" if credit > 0 else "done"
+        message = ("每日首次对话奖励已领取，+%g" % credit) if credit > 0 else "今日首次对话奖励已领取"
+        return AccountResult(account=None, ok=True, outcome=outcome, message=message, credit=credit,
+                             detail={"task_before": task, "task_after": task_after})
+    if credit > 0:
+        return AccountResult(account=None, ok=True, outcome="claimed",
+                             message="每日首次对话奖励已领取，+%g" % credit, credit=credit,
+                             detail={"task_before": task, "task_after": task_after})
+    raise ApiError("每日首次对话事件已上报，但服务端任务状态未变为已领取")
+
+
+def claim_other_tasks(session: requests.Session, home: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """领取任务中心里其他处于 claimable 状态的任务（通用里程碑领取）。"""
+    done: List[Dict[str, Any]] = []
+    programs = home.get("programs") if isinstance(home.get("programs"), list) else []
+    for program in programs:
+        if not isinstance(program, dict):
+            continue
+        for task in program.get("tasks") or []:
+            if not isinstance(task, dict):
+                continue
+            key = str(task.get("key") or "")
+            if key in (CHECKIN_KEY, FIRST_CHAT_KEY):
+                continue
+            claimable = task_claimable(task)
+            if not claimable:
+                continue
+            response = claim_task(session, task.get("id"), claimable["milestoneIndex"], claimable["periodKey"])
+            done.append({"key": key, "id": task.get("id"), "response": _payload_data(response)})
+    return done
 
 
 def get_home(session: requests.Session) -> Dict[str, Any]:
@@ -262,6 +393,50 @@ def _number(value: Any) -> Optional[float]:
         return None
 
 
+def _attach_task_center(session: requests.Session, account: Account,
+                        result: AccountResult, home: Dict[str, Any]) -> AccountResult:
+    """在签到结果上追加每日首次对话奖励 + 其他可领里程碑任务。"""
+    extra_results: List[AccountResult] = []
+    try:
+        first_chat = run_first_chat(session, home)
+        if first_chat is not None:
+            extra_results.append(first_chat)
+    except CroliError as exc:
+        extra_results.append(AccountResult(account=account, ok=False, outcome="failed",
+                                           message=_sanitize("每日首次对话奖励失败：%s" % exc)))
+    try:
+        others = claim_other_tasks(session, home)
+        if others:
+            extra_results.append(AccountResult(
+                account=account, ok=True, outcome="claimed",
+                message="已领取其他任务 %d 个" % len(others),
+                credit=0, detail={"other_tasks": others}))
+    except CroliError as exc:
+        extra_results.append(AccountResult(account=account, ok=False, outcome="failed",
+                                           message=_sanitize("其他任务领取失败：%s" % exc)))
+
+    if not extra_results:
+        return result
+    credit = result.credit + sum(item.credit for item in extra_results)
+    messages = [result.message] + [item.message for item in extra_results if item.message]
+    any_claimed = result.outcome == "claimed" or any(item.outcome == "claimed" for item in extra_results)
+    all_ok = result.ok and all(item.ok for item in extra_results)
+    outcome = ("claimed" if any_claimed else result.outcome) if all_ok else "failed"
+    detail = dict(result.detail)
+    detail["task_center"] = [
+        {"outcome": item.outcome, "message": item.message, "credit": item.credit, **item.detail}
+        for item in extra_results
+    ]
+    return AccountResult(
+        account=account,
+        ok=all_ok,
+        outcome=outcome,
+        message="；".join(messages),
+        credit=credit,
+        detail=detail,
+    )
+
+
 def run_account(
     account: Account,
     *,
@@ -273,13 +448,14 @@ def run_account(
         home_before = get_home(session)
         task_before = find_task(home_before)
         if task_done(task_before):
-            return AccountResult(
+            result = AccountResult(
                 account=account,
                 ok=True,
                 outcome="done",
                 message="服务端确认今日已签到",
                 detail={"task": task_before},
             )
+            return _attach_task_center(session, account, result, home_before)
 
         balance_before = get_balance(session)
         task_id = task_before.get("id")
@@ -324,7 +500,7 @@ def run_account(
             outcome = "claimed"
             message = "服务端确认签到"
             credit = 0
-        return AccountResult(
+        result = AccountResult(
             account=account,
             ok=True,
             outcome=outcome,
@@ -339,6 +515,7 @@ def run_account(
                 "balance_after": balance_after,
             },
         )
+        return _attach_task_center(session, account, result, home_after)
     finally:
         if owns_session:
             session.close()
