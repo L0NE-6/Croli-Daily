@@ -6,7 +6,7 @@
 
 **Croli 每日签到 · daily-checkin 任务发现 · taskId 提交 · 服务端回读**
 
-> 当前版本：**v1.0.0**（2026-11-24） · 从 programs[].tasks[] 定位任务，以回读状态决定成功
+> 当前版本：**v1.0.1**（2026-12-29） · 任务中心（首次对话奖励 + 可领里程碑）+ 浏览器 UA · 以回读状态决定成功
 
 [简体中文](README.md) · [English](docs/README.en.md) · [繁體中文](docs/README.zh-Hant.md) · [日本語](docs/README.ja.md) · [한국어](docs/README.ko.md) · [Português (BR)](docs/README.pt-BR.md)
 
@@ -296,7 +296,7 @@ Croli-Daily/
 
 ## 📦 版本与发布
 
-- 当前清单版本：`v1.0.0`，日期 `2026-11-24`。
+- 当前清单版本：`v1.0.1`，日期 `2026-12-29`。
 - 脚本版本与 `croli_daily.py` 内的 `VERSION` 保持一致。
 - 更新记录见 [CHANGELOG.md](CHANGELOG.md)，下载入口见 [Releases](https://github.com/L0NE-6/Croli-Daily/releases)。
 - Release 徽标由 GitHub 实时生成；如果页面尚未创建对应 Release，以 `CHANGELOG.md` 和仓库提交为准。

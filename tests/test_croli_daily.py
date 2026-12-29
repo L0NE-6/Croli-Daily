@@ -112,6 +112,13 @@ class CroliDailyTests(unittest.TestCase):
         self.assertNotIn("jwt-token", line)
         self.assertEqual(json.loads(line)["provider"], "croli")
 
+    def test_session_user_agent_matches_browser(self):
+        session = daily.make_session(account())
+        ua = session.headers["User-Agent"]
+        self.assertIn("Firefox/140.0", ua)
+        self.assertNotIn("Croli/1.0", ua)
+        session.close()
+
 
 if __name__ == "__main__":
     unittest.main()

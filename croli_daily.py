@@ -20,7 +20,9 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import requests
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
+# 与官方网页端一致的浏览器 UA（此前是 Croli/1.0 自定义串）
+USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 CREDITS_BASE = "https://ds.croli.net/credits"
 OPS_HOME_PATH = "/v1/ops/home"
 OPS_CHECKIN_PATH = "/v1/ops/checkin"
@@ -151,7 +153,7 @@ def make_session(account: Account) -> requests.Session:
             "Authorization": f"Bearer {account.token}",
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Croli/1.0",
+            "User-Agent": USER_AGENT,
         }
     )
     return session
